@@ -1,0 +1,1061 @@
+function runGSCReport() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  
+  // Read URLs from Column A (skip header row)
+  const urls = sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getValues().flat().filter(String);
+  
+  if (urls.length === 0) {
+    sheet.getRange(2, 1).setValue('No URLs found in Column A.');
+    return;
+  }
+  
+  // Clear old data and set headers
+  sheet.clear();
+  sheet.getRange(1, 1, 1, 10).setValues([['URL', 'Query', 'Last 7 Months Clicks', 'Last 7 Months Impressions', 'Last 7 Months CTR', 'Last 7 Months Position', 'Prev 7 Months Clicks', 'Change %', 'Status', 'Date']]);
+  
+  // Calculate date ranges for 7 months
+  const today = new Date();
+  const last7MEnd = formatDate(today);
+  const last7MStart = formatDate(new Date(today.getFullYear(), today.getMonth() - 7, today.getDate()));
+  const prev7MEnd = formatDate(new Date(today.getFullYear(), today.getMonth() - 7, today.getDate()));
+  const prev7MStart = formatDate(new Date(today.getFullYear(), today.getMonth() - 14, today.getDate()));
+  
+  let allRows = [];
+  
+  // Loop through each URL
+  for (let i = 0; i < urls.length; i++) {
+    const siteUrl = urls[i];
+    
+    // Rate limit: wait 1 second between URLs
+    if (i > 0) Utilities.sleep(1000);
+    
+    try {
+      // Fetch data for both 7-month periods
+      const last7MData = fetchGSCData(siteUrl, last7MStart, last7MEnd);
+      const prev7MData = fetchGSCData(siteUrl, prev7MStart, prev7MEnd);
+      
+      // Build lookup map for previous 7 months (query -> clicks)
+      const prev7MMap = {};
+      if (prev7MData.rows) {
+        prev7MData.rows.forEach(row => {
+          prev7MMap[row.keys[0]] = row.clicks;
+        });
+      }
+      
+      // Process current 7 months data
+      if (last7MData.rows) {
+        last7MData.rows.forEach(row => {
+          const query = row.keys[0];
+          const clicks = row.clicks;
+          const impressions = row.impressions;
+          const ctr = (row.ctr * 100).toFixed(2) + '%';
+          const position = row.position.toFixed(1);
+          const prevClicks = prev7MMap[query] || 0;
+          
+          let changePct = 'N/A';
+          let status = 'NEW';
+          
+          if (prevClicks > 0) {
+            const change = ((clicks - prevClicks) / prevClicks) * 100;
+            changePct = change.toFixed(1) + '%';
+            status = change < -15 ? 'DROP' : 'OK';
+          } else if (clicks > 0) {
+            status = 'NEW';
+          }
+          
+          allRows.push([siteUrl, query, clicks, impressions, ctr, position, prevClicks, changePct, status, new Date()]);
+        });
+      } else {
+        // No data for this URL
+        allRows.push([siteUrl, 'No data', 0, 0, '0%', 0, 0, 'N/A', 'NO DATA', new Date()]);
+      }
+      
+    } catch (e) {
+      allRows.push([siteUrl, 'Error: ' + e.message, 0, 0, '0%', 0, 0, 'N/A', 'ERROR', new Date()]);
+    }
+  }
+  
+  // Write all results
+  if (allRows.length > 0) {
+    sheet.getRange(2, 1, allRows.length, 10).setValues(allRows);
+    
+    // Color-code drops in red (Column I)
+    for (let i = 0; i < allRows.length; i++) {
+      if (allRows[i][8] === 'DROP') {
+        sheet.getRange(i + 2, 9).setBackground('#ffc7ce');
+      }
+    }
+    
+    // Send email report
+    sendEmailReport(sheet, allRows.length);
+  }
+}
+
+function fetchGSCData(siteUrl, startDate, endDate) {
+  const endpoint = 'https://www.googleapis.com/webmasters/v3/sites/' 
+                 + encodeURIComponent(siteUrl) 
+                 + '/searchAnalytics/query';
+  
+  const payload = {
+    startDate: startDate,
+    endDate: endDate,
+    dimensions: ['query'],
+    rowLimit: 500
+  };
+  
+  const response = UrlFetchApp.fetch(endpoint, {
+    method: 'post',
+    headers: {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+      'Content-Type': 'application/json'
+    },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  
+  const json = JSON.parse(response.getContentText());
+  
+  if (json.error) {
+    Logger.log('GSC API Error for ' + siteUrl + ': ' + JSON.stringify(json.error));
+  }
+  
+  return json;
+}
+
+function formatDate(date) {
+  return Utilities.formatDate(date, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+}
+
+function sendEmailReport(sheet, rowCount) {
+  const email = Session.getEffectiveUser().getEmail();
+  const data = sheet.getRange(1, 1, rowCount + 1, 10).getValues();
+  
+  // Build HTML table
+  let html = '<table border="1" cellpadding="6" style="border-collapse:collapse;font-family:Arial;font-size:12px;">';
+  html += '<tr style="background:#4285f4;color:white;font-weight:bold;">';
+  ['URL', 'Query', 'Last 7M Clicks', 'Last 7M Impressions', 'Last 7M CTR', 'Last 7M Position', 'Prev 7M Clicks', 'Change %', 'Status', 'Date'].forEach(h => {
+    html += '<td>' + h + '</td>';
+  });
+  html += '</tr>';
+  
+  for (let i = 1; i < data.length; i++) {
+    const isDrop = data[i][8] === 'DROP';
+    const bg = isDrop ? 'background:#ffc7ce;' : (i % 2 === 0 ? 'background:#f9f9f9;' : '');
+    html += '<tr style="' + bg + '">';
+    data[i].forEach(cell => {
+      html += '<td>' + cell + '</td>';
+    });
+    html += '</tr>';
+  }
+  html += '</table>';
+  
+  GmailApp.sendEmail(email, 'GSC 7-Month Report - ' + new Date().toDateString(), 'Your 7-month GSC report is attached.', {
+    htmlBody: '<h2>Search Console 7-Month Comparison Report</h2>' + html + '<p><em>Generated: ' + new Date() + '</em></p>'
+  });
+}
+
+//-----------------------------------------------------------
+
+function pullGA4OrganicData() {
+  const PROPERTY_ID = '517052086';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getActiveSheet();
+  
+  // Set headers in row 1 (columns B, C, D)
+  sheet.getRange(1, 2, 1, 3).setValues([['Landing Page', 'Sessions', 'Bounce Rate']]);
+  
+  // Date range: last 28 days
+  const endDate = new Date();
+  const startDate = new Date();
+  startDate.setDate(endDate.getDate() - 28);
+  
+  const endpoint = `https://analyticsdata.googleapis.com/v1beta/properties/${PROPERTY_ID}:runReport`;
+  
+  const payload = {
+    dateRanges: [{
+      startDate: Utilities.formatDate(startDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      endDate: Utilities.formatDate(endDate, Session.getScriptTimeZone(), 'yyyy-MM-dd')
+    }],
+    dimensions: [{ name: 'landingPage' }],
+    metrics: [{ name: 'sessions' }, { name: 'bounceRate' }],
+    dimensionFilter: {
+      filter: {
+        fieldName: 'sessionDefaultChannelGroup',
+        stringFilter: { matchType: 'EXACT', value: 'Organic Search' }
+      }
+    },
+    limit: 500
+  };
+  
+  const response = UrlFetchApp.fetch(endpoint, {
+    method: 'post',
+    headers: {
+      Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+      'Content-Type': 'application/json'
+    },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  
+  const json = JSON.parse(response.getContentText());
+  
+  if (json.error) {
+    Logger.log('GA4 Error: ' + JSON.stringify(json.error));
+    sheet.getRange(2, 2).setValue('Error: ' + json.error.message);
+    return;
+  }
+  
+  if (!json.rows || json.rows.length === 0) {
+    sheet.getRange(2, 2).setValue('No data found');
+    return;
+  }
+  
+  // Parse rows
+  const rows = json.rows.map(row => {
+    const landingPage = row.dimensionValues[0].value;
+    const sessions = parseInt(row.metricValues[0].value);
+    const bounceRate = (parseFloat(row.metricValues[1].value) * 100).toFixed(1) + '%';
+    return [landingPage, sessions, bounceRate];
+  });
+  
+  // Write data starting at row 2, column B
+  sheet.getRange(2, 2, rows.length, 3).setValues(rows);
+  Logger.log('Pulled ' + rows.length + ' rows');
+}
+
+//------------------------------------------------------------------
+
+function runTechnicalSEOAUDIT() {
+  const SITEMAP_URL = 'https://leavemeacomment.blogspot.com/sitemap.xml';
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Tech Audit') || ss.insertSheet('Tech Audit');
+  
+  // Clear and set headers
+  sheet.clear();
+  sheet.getRange(1, 1, 1, 10).setValues([[
+    'URL', 'Status', 'Title', 'Title Length', 'Meta Description', 'Meta Length',
+    'H1', 'Schema Type', 'BlogPosting', 'Issues'
+  ]]);
+  
+  // Step 1: Parse sitemap and get URLs
+  const urls = parseSitemap(SITEMAP_URL);
+  Logger.log('Found ' + urls.length + ' URLs in sitemap');
+  
+  if (urls.length === 0) {
+    sheet.getRange(2, 1).setValue('No URLs found in sitemap');
+    return;
+  }
+  
+  const results = [];
+  
+  // Step 2: Crawl each URL
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i];
+    
+    // Rate limit: 1 second between requests
+    if (i > 0) Utilities.sleep(1000);
+    
+    Logger.log('Crawling: ' + url);
+    const data = crawlPage(url);
+    results.push(data);
+  }
+  
+  // Step 3: Write results
+  if (results.length > 0) {
+    const rows = results.map(r => [
+      r.url, r.status, r.title, r.titleLength, r.meta, r.metaLength,
+      r.h1, r.schemaType, r.hasBlogPosting, r.issues.join(', ')
+    ]);
+    
+    sheet.getRange(2, 1, rows.length, 10).setValues(rows);
+    
+    // Color-code status
+    for (let i = 0; i < results.length; i++) {
+      const statusCell = sheet.getRange(i + 2, 2);
+      if (results[i].status === 200) statusCell.setBackground('#c6efce'); // Green
+      else if (results[i].status >= 400) statusCell.setBackground('#ffc7ce'); // Red
+      else statusCell.setBackground('#ffeb9c'); // Yellow
+    }
+  }
+  
+  Logger.log('Audit complete. ' + results.length + ' URLs crawled.');
+}
+
+function parseSitemap(sitemapUrl) {
+  try {
+    const response = UrlFetchApp.fetch(sitemapUrl, {
+      method: 'get',
+      muteHttpExceptions: true
+    });
+    
+    if (response.getResponseCode() !== 200) {
+      Logger.log('Sitemap error: ' + response.getResponseCode());
+      return [];
+    }
+    
+    const xml = response.getContentText();
+    const document = XmlService.parse(xml);
+    const root = document.getRootElement();
+    const namespace = XmlService.getNamespace('http://www.sitemaps.org/schemas/sitemap/0.9');
+    
+    const urls = [];
+    const urlElements = root.getChildren('url', namespace);
+    
+    urlElements.forEach(urlElement => {
+      const loc = urlElement.getChild('loc', namespace);
+      if (loc) urls.push(loc.getText());
+    });
+    
+    // Handle sitemap index (if it's a sitemap of sitemaps)
+    if (urls.length === 0) {
+      const sitemapElements = root.getChildren('sitemap', namespace);
+      sitemapElements.forEach(sitemapElement => {
+        const loc = sitemapElement.getChild('loc', namespace);
+        if (loc) {
+          const nestedUrls = parseSitemap(loc.getText());
+          urls.push(...nestedUrls);
+        }
+      });
+    }
+    
+    // ADD HOMEPAGE MANUALLY (if not already in sitemap)
+    const homepage = 'https://leavemeacomment.blogspot.com/';
+    if (!urls.includes(homepage)) {
+      urls.unshift(homepage); // Add to beginning of array
+      Logger.log('Added homepage manually: ' + homepage);
+    }
+    
+    return urls;
+    
+  } catch (e) {
+    Logger.log('Sitemap parse error: ' + e.message);
+    return [];
+  }
+}
+
+function crawlPage(url) {
+  const result = {
+    url: url,
+    status: 0,
+    title: '',
+    titleLength: 0,
+    meta: '',
+    metaLength: 0,
+    h1: '',
+    schemaType: 'None',
+    hasBlogPosting: 'No',
+    issues: []
+  };
+  
+  try {
+    const response = UrlFetchApp.fetch(url, {
+      method: 'get',
+      muteHttpExceptions: true,
+      followRedirects: true
+    });
+    
+    result.status = response.getResponseCode();
+    const html = response.getContentText();
+    
+    if (result.status !== 200) {
+      result.issues.push('HTTP ' + result.status);
+      return result;
+    }
+    
+    // Extract Title
+    const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
+    if (titleMatch) {
+      result.title = cleanHtml(titleMatch[1]);
+      result.titleLength = result.title.length;
+      if (result.titleLength < 30) result.issues.push('Title too short');
+      if (result.titleLength > 60) result.issues.push('Title too long');
+    } else {
+      result.issues.push('Missing title');
+    }
+    
+    // Extract Meta Description — FIXED with fallback
+    let metaDesc = '';
+    
+    // Method 1: Standard RegEx patterns
+    const metaMatch = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([\s\S]*?)["'][^>]*>/i) ||
+                      html.match(/<meta[^>]*content=["']([\s\S]*?)["'][^>]*name=["']description["'][^>]*>/i);
+    
+    if (metaMatch) {
+      metaDesc = metaMatch[1];
+    } else {
+      // Method 2: Fallback — scan all meta tags for description
+      const allMeta = html.match(/<meta[^>]*>/gi);
+      if (allMeta) {
+        for (const meta of allMeta) {
+          if (meta.includes('name="description"') || meta.includes("name='description'")) {
+            const contentMatch = meta.match(/content=["']([\s\S]*?)["']/i);
+            if (contentMatch) {
+              metaDesc = contentMatch[1];
+              break;
+            }
+          }
+        }
+      }
+    }
+    
+    if (metaDesc) {
+      result.meta = cleanHtml(metaDesc);
+      result.metaLength = result.meta.length;
+      if (result.metaLength < 120) result.issues.push('Meta too short');
+      if (result.metaLength > 160) result.issues.push('Meta too long');
+    } else {
+      result.issues.push('Missing meta description');
+    }
+    
+    // Extract H1
+    const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+    if (h1Match) {
+      result.h1 = cleanHtml(h1Match[1]);
+      if (result.h1.length === 0) result.issues.push('Empty H1');
+    } else {
+      result.issues.push('Missing H1');
+    }
+    
+    // Detect Schema — FIXED with JSON-LD + Microdata fallback
+    let schemaFound = false;
+    
+    // Method 1: JSON-LD
+    const jsonLdMatches = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/gi);
+    if (jsonLdMatches) {
+      jsonLdMatches.forEach(block => {
+        try {
+          const jsonStr = block.replace(/<script type="application\/ld\+json">/, '')
+                               .replace(/<\/script>/, '');
+          const schema = JSON.parse(jsonStr);
+          
+          if (schema['@type']) {
+            const types = Array.isArray(schema['@type']) ? schema['@type'] : [schema['@type']];
+            result.schemaType = types.join(', ');
+            schemaFound = true;
+            
+            if (types.some(t => t === 'BlogPosting' || t === 'Article')) {
+              result.hasBlogPosting = 'Yes';
+            }
+          }
+          
+          if (schema['@graph']) {
+            schema['@graph'].forEach(item => {
+              if (item['@type']) {
+                const graphTypes = Array.isArray(item['@type']) ? item['@type'] : [item['@type']];
+                if (graphTypes.some(t => t === 'BlogPosting' || t === 'Article')) {
+                  result.hasBlogPosting = 'Yes';
+                  schemaFound = true;
+                }
+              }
+            });
+          }
+          
+        } catch (e) {
+          // Invalid JSON, skip
+        }
+      });
+    }
+    
+    // Method 2: Microdata fallback
+    if (!schemaFound) {
+      const microdataMatch = html.match(/itemtype=["']https?:\/\/schema\.org\/(BlogPosting|Article|WebPage|Organization|WebSite)["']/i);
+      if (microdataMatch) {
+        result.schemaType = microdataMatch[1] + ' (Microdata)';
+        schemaFound = true;
+        if (microdataMatch[1] === 'BlogPosting' || microdataMatch[1] === 'Article') {
+          result.hasBlogPosting = 'Yes';
+        }
+      }
+    }
+    
+    if (!schemaFound) {
+      result.issues.push('No schema found (JSON-LD or Microdata)');
+    }
+    
+  } catch (e) {
+    result.status = 'Error';
+    result.issues.push(e.message);
+  }
+  
+  return result;
+}
+
+function cleanHtml(raw) {
+  if (!raw) return '';
+  return raw.replace(/<[^>]+>/g, '')
+            .replace(/&nbsp;/g, ' ')
+            .replace(/&amp;/g, '&')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/\s+/g, ' ')
+            .trim();
+}
+
+
+// ============================================
+// PAGESPEED INSIGHTS AUDIT
+// ============================================
+
+// ============================================
+// PAGESPEED INSIGHTS AUDIT — MOBILE + DESKTOP
+// ============================================
+
+/**
+ * Runs PageSpeed Insights on URLs in Column A
+ * Outputs both mobile and desktop to a single 'PageSpeed' sheet
+ */
+function runPageSpeedAudit() {
+  const props = PropertiesService.getScriptProperties();
+  const API_KEY = props.getProperty('PSI_API_KEY');
+  
+  if (!API_KEY) {
+    SpreadsheetApp.getUi().alert(
+      '❌ API Key Missing',
+      'Please set your PageSpeed API key in Script Properties (key name: PSI_API_KEY)\n\n' +
+      'Or use the menu: 🚀 SEO Dashboard → 🔑 Set PageSpeed API Key',
+      SpreadsheetApp.getUi().ButtonSet.OK
+    );
+    return;
+  }
+  // --------------
+  
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const inputSheet = ss.getActiveSheet();
+  
+  // Read URLs from Column A (skip header)
+  const lastRow = inputSheet.getLastRow();
+  if (lastRow < 2) {
+    SpreadsheetApp.getUi().alert('No URLs found in Column A.');
+    return;
+  }
+  
+  const urls = inputSheet.getRange(2, 1, lastRow - 1, 1).getValues().flat().filter(String);
+  
+  if (urls.length === 0) {
+    SpreadsheetApp.getUi().alert('No URLs found in Column A.');
+    return;
+  }
+  
+  // Create / clear output sheet
+  let outputSheet = ss.getSheetByName('PageSpeed');
+  if (!outputSheet) {
+    outputSheet = ss.insertSheet('PageSpeed');
+  }
+  outputSheet.clear();
+  
+  // Headers — side by side mobile + desktop
+  const headers = [
+    'URL',
+    'Mobile Score', 'Mobile FCP', 'Mobile LCP', 'Mobile TBT', 'Mobile CLS', 'Mobile SI', 'Mobile TTI',
+    'Desktop Score', 'Desktop FCP', 'Desktop LCP', 'Desktop TBT', 'Desktop CLS', 'Desktop SI', 'Desktop TTI',
+    'Status'
+  ];
+  
+  outputSheet.getRange(1, 1, 1, headers.length).setValues([headers])
+    .setFontWeight('bold')
+    .setBackground('#4285f4')
+    .setFontColor('white');
+  
+  const results = [];
+  
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i];
+    
+    // Rate limit between URLs
+    if (i > 0) Utilities.sleep(1000);
+    
+    try {
+      // Fetch MOBILE data
+      const mobileData = fetchPageSpeedData(url, 'mobile', API_KEY);
+      const mobileMetrics = parsePageSpeedMetrics(mobileData);
+      
+      // Small delay between mobile and desktop for same URL
+      Utilities.sleep(500);
+      
+      // Fetch DESKTOP data
+      const desktopData = fetchPageSpeedData(url, 'desktop', API_KEY);
+      const desktopMetrics = parsePageSpeedMetrics(desktopData);
+      
+      // Determine overall status
+      let status = 'OK';
+      if (mobileData.error || desktopData.error) status = 'Partial Error';
+      if (mobileData.error && desktopData.error) status = 'Error';
+      
+      results.push([
+        url,
+        mobileMetrics.score, mobileMetrics.fcp, mobileMetrics.lcp, mobileMetrics.tbt,
+        mobileMetrics.cls, mobileMetrics.si, mobileMetrics.tti,
+        desktopMetrics.score, desktopMetrics.fcp, desktopMetrics.lcp, desktopMetrics.tbt,
+        desktopMetrics.cls, desktopMetrics.si, desktopMetrics.tti,
+        status
+      ]);
+      
+    } catch (e) {
+      results.push([
+        url,
+        'Error', '', '', '', '', '', '',
+        'Error', '', '', '', '', '',
+        e.message
+      ]);
+    }
+  }
+  
+  // Write results
+  if (results.length > 0) {
+    outputSheet.getRange(2, 1, results.length, headers.length).setValues(results);
+    
+    // Color-code mobile scores (Column B)
+    for (let i = 0; i < results.length; i++) {
+      const score = results[i][1]; // Mobile score
+      const cell = outputSheet.getRange(i + 2, 2);
+      if (typeof score === 'number') {
+        if (score >= 90) cell.setBackground('#c6efce');      // Green
+        else if (score >= 50) cell.setBackground('#ffeb9c');  // Yellow
+        else cell.setBackground('#ffc7ce');                   // Red
+      }
+    }
+    
+    // Color-code desktop scores (Column I)
+    for (let i = 0; i < results.length; i++) {
+      const score = results[i][8]; // Desktop score
+      const cell = outputSheet.getRange(i + 2, 9);
+      if (typeof score === 'number') {
+        if (score >= 90) cell.setBackground('#c6efce');
+        else if (score >= 50) cell.setBackground('#ffeb9c');
+        else cell.setBackground('#ffc7ce');
+      }
+    }
+  }
+  
+  SpreadsheetApp.getUi().alert(
+    '✅ PageSpeed Audit Complete',
+    results.length + ' URLs checked (Mobile + Desktop).\n\nCheck the "PageSpeed" sheet.',
+    SpreadsheetApp.getUi().ButtonSet.OK
+  );
+}
+
+/**
+ * Calls PageSpeed Insights API v5
+ */
+function fetchPageSpeedData(url, strategy, apiKey) {
+  const endpoint = 'https://www.googleapis.com/pagespeedonline/v5/runPagespeed'
+    + '?url=' + encodeURIComponent(url)
+    + '&strategy=' + strategy
+    + '&category=PERFORMANCE'
+    + '&key=' + apiKey;
+  
+  const response = UrlFetchApp.fetch(endpoint, {
+    method: 'get',
+    muteHttpExceptions: true
+  });
+  
+  return JSON.parse(response.getContentText());
+}
+
+/**
+ * Extracts metrics from PSI response
+ */
+function parsePageSpeedMetrics(data) {
+  if (data.error) {
+    return {
+      score: 'Error',
+      fcp: '', lcp: '', tbt: '', cls: '', si: '', tti: ''
+    };
+  }
+  
+  const lighthouse = data.lighthouseResult;
+  const categories = lighthouse.categories;
+  const audits = lighthouse.audits;
+  
+  return {
+    score: categories.performance ? Math.round(categories.performance.score * 100) : 'N/A',
+    fcp: getAuditValue(audits, 'first-contentful-paint', 1000),
+    lcp: getAuditValue(audits, 'largest-contentful-paint', 1000),
+    tbt: getAuditValue(audits, 'total-blocking-time', 1, true),
+    cls: getAuditValue(audits, 'cumulative-layout-shift', 1, false, true),
+    si:  getAuditValue(audits, 'speed-index', 1000),
+    tti: getAuditValue(audits, 'interactive', 1000)
+  };
+}
+
+/**
+ * Safely extracts numeric audit values
+ */
+function getAuditValue(audits, auditKey, divisor, isInteger, rawDecimal) {
+  if (!audits[auditKey] || audits[auditKey].numericValue === undefined) return 'N/A';
+  
+  const val = audits[auditKey].numericValue;
+  if (rawDecimal) return val.toFixed(3);
+  if (isInteger) return Math.round(val);
+  return (val / divisor).toFixed(2);
+}
+
+//------------------------------------------------------------------
+
+// ============================================
+// UNIFIED DASHBOARD WITH PAGESPEED
+// ============================================
+
+function runUnifiedDashboard() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  const gscSheet = ss.getSheetByName('GSC');
+  const ga4Sheet = ss.getSheetByName('GA4');
+  const auditSheet = ss.getSheetByName('Tech Audit');
+  const psSheet = ss.getSheetByName('PageSpeed');
+  
+  const dashSheet = ss.getSheetByName('Dashboard') || ss.insertSheet('Dashboard');
+  dashSheet.clear();
+  
+  dashSheet.getRange(1, 1, 1, 20).setValues([[
+    'URL', 'GSC Clicks', 'GSC Impressions', 'GSC CTR', 'GSC Position',
+    'GA4 Sessions', 'GA4 Bounce Rate',
+    'Title', 'Title Length', 'Meta Length', 'H1', 'Schema', 'Issues',
+    'Mobile Score', 'Mobile LCP', 'Mobile CLS',
+    'Desktop Score', 'Desktop LCP', 'Desktop CLS',
+    'Health Score'
+  ]]);
+  
+  const gscMap = buildGSCMap(gscSheet);
+  const ga4Map = buildGA4Map(ga4Sheet);
+  const auditMap = buildAuditMap(auditSheet);
+  const psMap = buildPageSpeedMap(psSheet);
+  
+  const allUrls = [...new Set([
+    ...Object.keys(gscMap),
+    ...Object.keys(ga4Map),
+    ...Object.keys(auditMap),
+    ...Object.keys(psMap)
+  ])];
+  
+  const rows = [];
+  
+  allUrls.forEach(url => {
+    const gsc = gscMap[url] || { clicks: 0, impressions: 0, ctr: '0%', position: 0 };
+    const ga4 = ga4Map[url] || { sessions: 0, bounceRate: 'N/A' };
+    const audit = auditMap[url] || { title: '', titleLen: 0, metaLen: 0, h1: '', schema: 'None', issues: [] };
+    const ps = psMap[url] || { mobileScore: 'N/A', mobileLcp: 'N/A', mobileCls: 'N/A', desktopScore: 'N/A', desktopLcp: 'N/A', desktopCls: 'N/A' };
+    
+    const clicksNum = parseInt(gsc.clicks) || 0;
+    const sessionsNum = parseInt(ga4.sessions) || 0;
+    let bounceRateNum = 0;
+    if (typeof ga4.bounceRate === 'string' && ga4.bounceRate.includes('%')) {
+      bounceRateNum = parseFloat(ga4.bounceRate.replace('%', ''));
+    }
+    
+    const mobileScoreNum = parseInt(ps.mobileScore) || 0;
+    const mobileLcpNum = parseFloat(ps.mobileLcp) || 0;
+    const mobileClsNum = parseFloat(ps.mobileCls) || 0;
+    
+    let healthScore = 'Healthy';
+    let issues = [...audit.issues];
+    
+    const isNoData = (gsc.clicks === 'No data' || gsc.clicks === 'Error' || isNaN(clicksNum)) 
+                  && (ga4.sessions === 'N/A' || ga4.sessions === 'No data' || sessionsNum === 0 || isNaN(sessionsNum));
+    
+    if (isNoData) {
+      healthScore = 'No Data';
+    }
+    else if (mobileScoreNum > 0 && mobileScoreNum < 50) {
+      healthScore = 'Poor Mobile Speed';
+      issues.push('Mobile PageSpeed ' + mobileScoreNum + ' (needs <50)');
+    }
+    else if (mobileScoreNum >= 50 && mobileScoreNum < 90) {
+      healthScore = 'Slow Mobile Speed';
+      issues.push('Mobile PageSpeed ' + mobileScoreNum + ' (target 90+)');
+    }
+    else if (mobileLcpNum > 2.5) {
+      healthScore = 'Slow LCP';
+      issues.push('Mobile LCP ' + mobileLcpNum + 's (target <2.5s)');
+    }
+    else if (mobileClsNum > 0.1) {
+      healthScore = 'Layout Shift Issue';
+      issues.push('Mobile CLS ' + mobileClsNum + ' (target <0.1)');
+    }
+    else if (clicksNum > 0 && bounceRateNum > 70) {
+      healthScore = 'Traffic Quality Issue';
+      issues.push('High bounce rate (' + bounceRateNum + '%)');
+    }
+    else if (clicksNum > 0 && sessionsNum === 0) {
+      healthScore = 'GA4 Missing';
+    }
+    else if (clicksNum === 0 && sessionsNum > 0) {
+      healthScore = 'GSC Missing';
+    }
+    else if (audit.titleLen === 0) {
+      healthScore = 'Critical';
+      issues.push('Missing title');
+    } else if (audit.titleLen < 30 || audit.titleLen > 60) {
+      healthScore = 'Title Issue';
+    } else if (audit.metaLen === 0) {
+      healthScore = 'Meta Missing';
+    } else if (audit.schema === 'None') {
+      healthScore = 'No Schema';
+    } else if (bounceRateNum > 50 && bounceRateNum <= 70) {
+      healthScore = 'Monitor';
+    }
+    
+    rows.push([
+      url, gsc.clicks, gsc.impressions, gsc.ctr, gsc.position,
+      ga4.sessions, ga4.bounceRate,
+      audit.title, audit.titleLen, audit.metaLen, audit.h1, audit.schema,
+      issues.join('; '),
+      ps.mobileScore, ps.mobileLcp, ps.mobileCls,
+      ps.desktopScore, ps.desktopLcp, ps.desktopCls,
+      healthScore
+    ]);
+  });
+  
+  if (rows.length > 0) {
+    dashSheet.getRange(2, 1, rows.length, 20).setValues(rows);
+    
+    for (let i = 0; i < rows.length; i++) {
+      const score = rows[i][19];
+      const cell = dashSheet.getRange(i + 2, 20);
+      if (score === 'Healthy') cell.setBackground('#c6efce');
+      else if (score === 'Critical' || score === 'Traffic Quality Issue' || score === 'Poor Mobile Speed') cell.setBackground('#ffc7ce');
+      else if (score === 'No Data') cell.setBackground('#d9d9d9');
+      else cell.setBackground('#ffeb9c');
+    }
+    
+    for (let i = 0; i < rows.length; i++) {
+      const mScore = parseInt(rows[i][13]);
+      const mCell = dashSheet.getRange(i + 2, 14);
+      if (!isNaN(mScore)) {
+        if (mScore >= 90) mCell.setBackground('#c6efce');
+        else if (mScore >= 50) mCell.setBackground('#ffeb9c');
+        else mCell.setBackground('#ffc7ce');
+      }
+      
+      const dScore = parseInt(rows[i][16]);
+      const dCell = dashSheet.getRange(i + 2, 17);
+      if (!isNaN(dScore)) {
+        if (dScore >= 90) dCell.setBackground('#c6efce');
+        else if (dScore >= 50) dCell.setBackground('#ffeb9c');
+        else dCell.setBackground('#ffc7ce');
+      }
+    }
+  }
+  
+  const totalPages = rows.length;
+  const missingCount = rows.filter(r => r[19] === 'No Data').length;
+  const reviewCount = rows.filter(r => r[19] === 'Traffic Quality Issue' || r[19] === 'Critical' || r[19] === 'Poor Mobile Speed').length;
+  const checkCount = rows.filter(r => r[19] === 'GA4 Missing' || r[19] === 'GSC Missing' || r[19] === 'Meta Missing').length;
+  const watchCount = rows.filter(r => r[19] === 'Monitor' || r[19] === 'Title Issue' || r[19] === 'No Schema' || r[19] === 'Slow Mobile Speed' || r[19] === 'Slow LCP' || r[19] === 'Layout Shift Issue').length;
+  const healthyCount = totalPages - missingCount - reviewCount - checkCount - watchCount;
+  
+  dashSheet.getRange(1, 22, 8, 2).setValues([
+    ['Summary', ''],
+    ['Total Pages', totalPages],
+    ['Healthy', healthyCount],
+    ['Traffic Quality / Critical / Poor Speed (Red)', reviewCount],
+    ['Monitor / Title / Schema / Slow Speed (Yellow)', watchCount],
+    ['Missing Data (Yellow)', checkCount],
+    ['No Data (Gray)', missingCount],
+    ['PageSpeed Audited', Object.keys(psMap).length]
+  ]);
+  
+  sendUnifiedReport(dashSheet, rows, totalPages, healthyCount, reviewCount, watchCount, checkCount, missingCount, Object.keys(psMap).length);
+  
+  Logger.log('Dashboard updated. ' + totalPages + ' URLs.');
+}
+
+// ============================================
+// FIXED: buildPageSpeedMap for side-by-side format
+// ============================================
+
+function buildPageSpeedMap(sheet) {
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  
+  // Side-by-side format:
+  // A:URL, B:Mobile Score, C:Mobile FCP, D:Mobile LCP, E:Mobile TBT, F:Mobile CLS, G:Mobile SI, H:Mobile TTI,
+  // I:Desktop Score, J:Desktop FCP, K:Desktop LCP, L:Desktop TBT, M:Desktop CLS, N:Desktop SI, O:Desktop TTI, P:Status
+  
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 16).getValues();
+  
+  data.forEach(row => {
+    const url = row[0];
+    if (!url) return;
+    
+    map[url] = {
+      mobileScore: row[1] !== undefined && row[1] !== '' ? row[1] : 'N/A',
+      mobileLcp: row[3] !== undefined && row[3] !== '' ? row[3] : 'N/A',
+      mobileCls: row[5] !== undefined && row[5] !== '' ? row[5] : 'N/A',
+      desktopScore: row[8] !== undefined && row[8] !== '' ? row[8] : 'N/A',
+      desktopLcp: row[10] !== undefined && row[10] !== '' ? row[10] : 'N/A',
+      desktopCls: row[12] !== undefined && row[12] !== '' ? row[12] : 'N/A'
+    };
+  });
+  
+  return map;
+}
+
+// ============================================
+// OTHER MAP BUILDERS (unchanged)
+// ============================================
+
+function buildGSCMap(sheet) {
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 5).getValues();
+  data.forEach(row => {
+    if (row[0]) map[row[0]] = { clicks: row[1] || 0, impressions: row[2] || 0, ctr: row[3] || '0%', position: row[4] || 0 };
+  });
+  return map;
+}
+
+function buildGA4Map(sheet) {
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 3).getValues();
+  data.forEach(row => {
+    if (row[0]) map[row[0]] = { sessions: row[1] || 0, bounceRate: row[2] || 'N/A' };
+  });
+  return map;
+}
+
+function buildAuditMap(sheet) {
+  const map = {};
+  if (!sheet || sheet.getLastRow() < 2) return map;
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, 10).getValues();
+  data.forEach(row => {
+    if (row[0]) {
+      map[row[0]] = {
+        title: row[2] || '',
+        titleLen: row[3] || 0,
+        metaLen: row[5] || 0,
+        h1: row[6] || '',
+        schema: row[7] || 'None',
+        issues: row[9] ? String(row[9]).split(', ') : []
+      };
+    }
+  });
+  return map;
+}
+
+// ============================================
+// EMAIL REPORT
+// ============================================
+
+function sendUnifiedReport(sheet, rows, totalPages, healthyCount, reviewCount, watchCount, checkCount, missingCount, psCount) {
+  const email = Session.getEffectiveUser().getEmail();
+  
+  let html = '<table border="1" cellpadding="6" style="border-collapse:collapse;font-family:Arial;font-size:12px;">';
+  html += '<tr style="background:#4285f4;color:white;font-weight:bold;">';
+  ['URL', 'Clicks', 'Impressions', 'CTR', 'Position', 'Sessions', 'Bounce Rate', 'Title', 'Title Len', 'Meta Len', 'H1', 'Schema', 'Issues', 'Mobile Score', 'Mobile LCP', 'Mobile CLS', 'Desktop Score', 'Desktop LCP', 'Desktop CLS', 'Health'].forEach(h => {
+    html += '<th>' + h + '</th>';
+  });
+  html += '</tr>';
+  
+  for (let i = 0; i < rows.length; i++) {
+    const health = rows[i][19];
+    let bg = '';
+    if (health === 'Healthy') bg = 'background:#c6efce;';
+    else if (health === 'Critical' || health === 'Traffic Quality Issue' || health === 'Poor Mobile Speed') bg = 'background:#ffc7ce;';
+    else if (health === 'No Data') bg = 'background:#d9d9d9;';
+    else bg = 'background:#ffeb9c;';
+    
+    html += '<tr style="' + bg + '">';
+    rows[i].forEach(cell => {
+      html += '<td>' + cell + '</td>';
+    });
+    html += '</tr>';
+  }
+  html += '</table>';
+  
+  const summary = '<h3>Summary</h3>' +
+    '<p>Total URLs: ' + totalPages + '</p>' +
+    '<p>🟢 Healthy: ' + healthyCount + '</p>' +
+    '<p>🔴 Critical/Traffic Quality/Poor Speed: ' + reviewCount + '</p>' +
+    '<p>🟡 Monitor/Title/Schema/Slow Speed: ' + watchCount + '</p>' +
+    '<p>🟡 Missing Data: ' + checkCount + '</p>' +
+    '<p>⚪ No Data: ' + missingCount + '</p>' +
+    '<p>⚡ PageSpeed Audited: ' + (psCount || 0) + ' URLs</p>';
+  
+  GmailApp.sendEmail(email, 'Unified SEO Dashboard - ' + new Date().toDateString(), 'View the HTML report.', {
+    htmlBody: '<h2>Unified SEO Dashboard</h2>' + summary + html + '<p><em>Generated: ' + new Date() + '</em></p>'
+  });
+  
+  Logger.log('Email sent to ' + email);
+}
+
+
+// ============================================
+// UNIFIED MENU FOR YOUR SEO DASHBOARD PROJECT
+// ============================================
+
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  
+  ui.createMenu('🚀 SEO Dashboard')
+    .addSubMenu(
+      ui.createMenu('📊 Search Console')
+        .addItem('▶ Run GSC 7-Month Report', 'menuRunGSCReport')
+        .addItem('▶ Run GSC Report + Email', 'menuRunGSCReportWithEmail')
+    )
+    .addSubMenu(
+      ui.createMenu('📈 GA4 Analytics')
+        .addItem('▶ Pull GA4 Organic Data', 'menuPullGA4Data')
+    )
+    .addSubMenu(
+      ui.createMenu('🔍 Technical Audit')
+        .addItem('▶ Run Full Tech Audit', 'menuRunTechAudit')
+    )
+
+    .addSubMenu(
+      ui.createMenu('⚡ PageSpeed')
+      .addItem('▶ Run Mobile + Run Desktop', 'menuRunPageSpeed')
+    ) 
+
+    .addSubMenu(
+      ui.createMenu('📋 Unified Dashboard')
+        .addItem('▶ Build Dashboard', 'menuRunUnifiedDashboard')
+        .addItem('▶ Build + Email Report', 'menuRunUnifiedDashboardWithEmail')
+    )
+    .addSeparator()
+    .addItem('🛠️ Setup / Instructions', 'setupSEOProject')
+    .addToUi();
+}
+
+// ============================================
+// MENU WRAPPERS (UI-safe)
+// ============================================
+
+function menuRunGSCReport() {
+  runGSCReport();
+  SpreadsheetApp.getUi().alert('✅ GSC 7-Month Report complete!\nCheck the active sheet for results.');
+}
+
+function menuRunGSCReportWithEmail() {
+  runGSCReport();
+  SpreadsheetApp.getUi().alert('✅ GSC Report complete and emailed!');
+}
+
+function menuPullGA4Data() {
+  pullGA4OrganicData();
+  SpreadsheetApp.getUi().alert('✅ GA4 organic data pulled!\nCheck columns B–D of the active sheet.');
+}
+
+function menuRunTechAudit() {
+  runTechnicalSEOAUDIT();
+  SpreadsheetApp.getUi().alert('✅ Technical audit complete!\nCheck the "Tech Audit" sheet.');
+}
+
+function menuRunPageSpeed() {
+  runPageSpeedAudit();
+  SpreadsheetApp.getUi().alert('✅ PageSpeed audit complete (Mobile + Desktop)!\nCheck the "PageSpeed" sheet.');
+}
+
+function menuRunUnifiedDashboard() {
+  runUnifiedDashboard();
+  SpreadsheetApp.getUi().alert('✅ Unified Dashboard built!\nCheck the "Dashboard" sheet.');
+}
+
+function menuRunUnifiedDashboardWithEmail() {
+  runUnifiedDashboard();
+  SpreadsheetApp.getUi().alert('✅ Dashboard built and report emailed!');
+}
